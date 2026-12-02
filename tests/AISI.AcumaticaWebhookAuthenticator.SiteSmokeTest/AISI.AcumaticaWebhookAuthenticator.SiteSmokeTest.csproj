@@ -1,13 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!--
-      Manual on-instance smoke-test handlers. Not shipped, not packed, not built in CI — this
-      compiles against a local site's Bin exactly like the adapter (RequiresAcumaticaBin brings in
-      the shared Bin-path guard and Acuminator from Directory.Build.props), gets dropped into that
-      Bin, and is exercised by POSTing real webhook requests at the site. Delete the registrations
-      and this DLL from the site when done.
-    -->
+    <!-- Manual on-site smoke tests; not built in CI. See CONTRIBUTING.md. -->
     <TargetFramework>net48</TargetFramework>
     <AssemblyName>AISI.AcumaticaWebhookAuthenticator.SiteSmokeTest</AssemblyName>
     <RootNamespace>AISI.AcumaticaWebhookAuthenticator.SiteSmokeTest</RootNamespace>
@@ -22,6 +16,26 @@
   <ItemGroup>
     <Reference Include="PX.Api.Webhooks.Abstractions">
       <HintPath>$(AcumaticaBinPath)\PX.Api.Webhooks.Abstractions.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="PX.Data">
+      <HintPath>$(AcumaticaBinPath)\PX.Data.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="PX.Data.BQL.Fluent">
+      <HintPath>$(AcumaticaBinPath)\PX.Data.BQL.Fluent.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="PX.Common">
+      <HintPath>$(AcumaticaBinPath)\PX.Common.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="PX.Common.Std">
+      <HintPath>$(AcumaticaBinPath)\PX.Common.Std.dll</HintPath>
+      <Private>False</Private>
+    </Reference>
+    <Reference Include="Microsoft.Extensions.Primitives">
+      <HintPath>$(AcumaticaBinPath)\Microsoft.Extensions.Primitives.dll</HintPath>
       <Private>False</Private>
     </Reference>
   </ItemGroup>

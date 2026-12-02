@@ -5,7 +5,7 @@ using System.Collections.Generic;
 
 namespace AISI.AcumaticaWebhookAuthenticator.Authentication
 {
-    /// <summary>Inbound request as authenticators see it. <see cref="Body"/> is the raw arrival bytes, not a copy.</summary>
+    /// <summary>Inbound request as authenticators see it, where <see cref="Body"/> is the caller's raw array rather than a copy so it must be treated as read-only.</summary>
     public sealed class WebhookAuthContext
     {
         #region Construction and state
@@ -13,7 +13,6 @@ namespace AISI.AcumaticaWebhookAuthenticator.Authentication
 
         private readonly Dictionary<string, IReadOnlyList<string>> _headers;
 
-        /// <summary>Creates a context from multi-valued headers.</summary>
         public WebhookAuthContext(
             byte[] body,
             IReadOnlyDictionary<string, IReadOnlyList<string>> headers,
@@ -21,26 +20,10 @@ namespace AISI.AcumaticaWebhookAuthenticator.Authentication
             string? path,
             DateTimeOffset receivedOn,
             Guid? webhookId = null)
+            : this(body, Copy(headers), method, path, receivedOn, webhookId)
         {
-            if (headers is null)
-            {
-                throw new ArgumentNullException(nameof(headers));
-            }
-
-            Body = body ?? throw new ArgumentNullException(nameof(body));
-            Method = method;
-            Path = path;
-            ReceivedOn = receivedOn;
-            WebhookId = webhookId;
-
-            _headers = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
-            foreach (KeyValuePair<string, IReadOnlyList<string>> header in headers)
-            {
-                _headers[header.Key] = Sanitize(header.Value);
-            }
         }
 
-        /// <summary>Creates a context from single-valued headers.</summary>
         public WebhookAuthContext(
             byte[] body,
             IReadOnlyDictionary<string, string> headers,
@@ -51,41 +34,37 @@ namespace AISI.AcumaticaWebhookAuthenticator.Authentication
             : this(body, Widen(headers), method, path, receivedOn, webhookId)
         {
         }
+
+        private WebhookAuthContext(
+            byte[] body,
+            Dictionary<string, IReadOnlyList<string>> headers,
+            string? method,
+            string? path,
+            DateTimeOffset receivedOn,
+            Guid? webhookId)
+        {
+            Body = body ?? throw new ArgumentNullException(nameof(body));
+            _headers = headers;
+            Method = method;
+            Path = path;
+            ReceivedOn = receivedOn;
+            WebhookId = webhookId;
+        }
         #endregion
 
         #region Request data
-        /// <summary>
-        /// Raw request body bytes, exactly as received. This is the live array the caller supplied,
-        /// not a copy; treat it as read-only.
-        /// </summary>
         public byte[] Body { get; }
 
-        /// <summary>HTTP method, or <see langword="null"/> when the platform did not surface one.</summary>
         public string? Method { get; }
 
-        /// <summary>Request path, or <see langword="null"/> when the platform did not surface one.</summary>
         public string? Path { get; }
 
-        /// <summary>When the request arrived.</summary>
         public DateTimeOffset ReceivedOn { get; }
 
-        /// <summary>
-        /// The webhook registration this request arrived on, when the host surfaces one.
-        /// JWT audience binding uses this by default so a reused secret cannot cross webhooks.
-        /// </summary>
         public Guid? WebhookId { get; }
-
-        /// <summary>Request headers, matched case-insensitively.</summary>
-        public IReadOnlyDictionary<string, IReadOnlyList<string>> Headers => _headers;
         #endregion
 
         #region Header lookup
-        /// <summary>
-        /// Looks up every value of a header, case-insensitively.
-        /// </summary>
-        /// <param name="name">Header name.</param>
-        /// <param name="values">The values when present, otherwise empty. Never null.</param>
-        /// <returns><see langword="true"/> when the header is present with at least one value.</returns>
         public bool TryGetHeaderValues(string name, out IReadOnlyList<string> values)
         {
             if (name is object && _headers.TryGetValue(name, out IReadOnlyList<string> found) && found.Count > 0)
@@ -98,18 +77,6 @@ namespace AISI.AcumaticaWebhookAuthenticator.Authentication
             return false;
         }
 
-        /// <summary>
-        /// Looks up a header as a single string, case-insensitively.
-        /// </summary>
-        /// <param name="name">Header name.</param>
-        /// <param name="value">
-        /// The header value when present, otherwise <see cref="string.Empty"/>. Never null, so a
-        /// caller that ignores the return value cannot end up passing null onward. A repeated header
-        /// is joined with "," as HTTP field-value folding specifies — which is what the
-        /// <c>{header:Name}</c> template token needs, and why signature extraction uses
-        /// <see cref="TryGetHeaderValues"/> instead.
-        /// </param>
-        /// <returns><see langword="true"/> when the header is present.</returns>
         public bool TryGetHeader(string name, out string value)
         {
             if (!TryGetHeaderValues(name, out IReadOnlyList<string> values))
@@ -123,7 +90,26 @@ namespace AISI.AcumaticaWebhookAuthenticator.Authentication
         }
         #endregion
 
-        #region Internals
+        #region Header normalisation
+        /// <summary>Copies multi-valued headers into a case-insensitive dictionary with null values sanitized.</summary>
+        private static Dictionary<string, IReadOnlyList<string>> Copy(
+            IReadOnlyDictionary<string, IReadOnlyList<string>> headers)
+        {
+            if (headers is null)
+            {
+                throw new ArgumentNullException(nameof(headers));
+            }
+
+            var copy = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, IReadOnlyList<string>> header in headers)
+            {
+                copy[header.Key] = Sanitize(header.Value);
+            }
+
+            return copy;
+        }
+
+        /// <summary>Converts single-valued headers into a case-insensitive multi-valued dictionary.</summary>
         private static Dictionary<string, IReadOnlyList<string>> Widen(
             IReadOnlyDictionary<string, string> headers)
         {
@@ -135,16 +121,14 @@ namespace AISI.AcumaticaWebhookAuthenticator.Authentication
             var widened = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (KeyValuePair<string, string> header in headers)
             {
-                // The nullable annotations promise non-null values, but the intended caller is a
-                // net48 adapter where the compiler enforces nothing. A null slipping through here
-                // would surface as an ArgumentNullException inside template resolution - a 500 on
-                // the request path, which this library's own rules forbid.
-                widened[header.Key] = new[] { header.Value is null ? string.Empty : header.Value };
+                // net48 callers get no nullable enforcement; a null must become empty, not a 500.
+                widened[header.Key] = new[] { header.Value ?? string.Empty };
             }
 
             return widened;
         }
 
+        /// <summary>Replaces null header values with empty strings, returning the original list untouched when it has none.</summary>
         private static IReadOnlyList<string> Sanitize(IReadOnlyList<string>? values)
         {
             if (values is null || values.Count == 0)
@@ -167,11 +151,10 @@ namespace AISI.AcumaticaWebhookAuthenticator.Authentication
                 return values;
             }
 
-            // Copied only on the rare null-carrying path, so the common case stays allocation-free.
             var cleaned = new string[values.Count];
             for (int i = 0; i < values.Count; i++)
             {
-                cleaned[i] = values[i] is null ? string.Empty : values[i];
+                cleaned[i] = values[i] ?? string.Empty;
             }
 
             return cleaned;

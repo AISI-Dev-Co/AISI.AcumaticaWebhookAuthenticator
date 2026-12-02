@@ -13,66 +13,17 @@ using PX.Data;
 
 namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
 {
-    /// <summary>
-    /// An <see cref="IWebhookHandler"/> that authenticates the request before any consumer code
-    /// sees it. Inherit, say how to authenticate, and implement the business logic.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// <example>
-    /// A GitHub-signed webhook whose secret an administrator maintains on the webhook secrets
-    /// screen:
-    /// <code>
-    /// public class PushEventHandler : AuthenticatedWebhookHandlerBase
-    /// {
-    ///     protected override IWebhookAuthenticator CreateAuthenticator(IWebhookSecretProvider secrets) =&gt;
-    ///         new HmacAuthenticator(WebhookAuthPresets.GitHub(secrets));
-    ///
-    ///     protected override Task ProcessAsync(AuthenticatedWebhookContext context, CancellationToken cancellation)
-    ///     {
-    ///         // context.Body is the request body. HMAC schemes verified those bytes;
-    ///         // SECRET / BASIC / NONE / unbound JWT did not.
-    ///     }
-    /// }
-    /// </code>
-    /// </example>
-    /// </para>
-    /// <para>
-    /// The secret provider handed to <see cref="CreateAuthenticator"/> is keyed to the webhook
-    /// registration the request arrived on (<c>WebhookDefinition.Id</c> =
-    /// <c>WebHook.WebHookID</c>), so one handler type registered under several webhooks gets a
-    /// separate secret per registration, uniformly stored, with no per-handler storage code.
-    /// </para>
-    /// <para>
-    /// The platform constructs a fresh handler instance per request, so the authenticator map is
-    /// static, keyed by handler type and webhook registration: one authenticator is built on a
-    /// registration's first request and reused process-wide. A misconfiguration — an incoherent
-    /// option set, a <c>{path}</c> template — therefore throws on the first request rather than at
-    /// deploy time; it throws loudly and on every request, rather than denying quietly, because a
-    /// developer error should read as one and not as a sender problem.
-    /// </para>
-    /// <para>
-    /// Authentication failures are uniform: same 401, same generic body, whatever the reason. The
-    /// specific <see cref="Diagnostics.AuthFailureCode"/> goes to <see cref="PXTrace"/> only. A
-    /// 401 that distinguished "malformed" from "mismatched" would be a decision oracle.
-    /// </para>
-    /// </remarks>
+    /// <summary>An <see cref="IWebhookHandler"/> that authenticates each request before <see cref="ProcessAsync"/> sees it.</summary>
     public abstract class AuthenticatedWebhookHandlerBase : IWebhookHandler
     {
         #region Construction and state
+        // One authenticator per handler type and registration, built on first request so a misconfiguration throws every time.
         private static readonly ConcurrentDictionary<(Type HandlerType, Guid WebhookId), RegistrationEntry> Registrations =
             new ConcurrentDictionary<(Type HandlerType, Guid WebhookId), RegistrationEntry>();
 
         private readonly int _maxBodyLength;
 
-        /// <summary>
-        /// Creates the handler.
-        /// </summary>
-        /// <param name="maxBodyLength">
-        /// Body cap in bytes. Defaults to the platform's own 1 MB limit; a tighter cap is a
-        /// refinement, a looser one is ineffective behind the platform's.
-        /// </param>
-        /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxBodyLength"/> is negative.</exception>
+        // The default matches the platform's own 1 MB cap, so only a tighter cap has any effect.
         protected AuthenticatedWebhookHandlerBase(int maxBodyLength = BoundedBodyReader.DefaultMaxLength)
         {
             if (maxBodyLength < 0)
@@ -85,35 +36,19 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
         #endregion
 
         #region Extension points
-        /// <summary>
-        /// Builds the authenticator for one webhook registration. Called once per registration, on
-        /// its first request.
-        /// </summary>
-        /// <param name="secretProvider">
-        /// The secret store for this registration. Pass it to the scheme's options; ignore it only
-        /// for <see cref="NoneAuthenticator"/>.
-        /// </param>
-        /// <returns>The authenticator. Must not be null.</returns>
+        /// <summary>Builds the authenticator for one webhook registration from the registration's secret provider.</summary>
         protected abstract IWebhookAuthenticator CreateAuthenticator(IWebhookSecretProvider secretProvider);
 
-        /// <summary>
-        /// The business logic. Runs only after the request authenticated.
-        /// </summary>
-        /// <param name="context">The platform context plus the request body buffer. Signature coverage depends on the scheme.</param>
-        /// <param name="cancellation">The cancellation token.</param>
+        /// <summary>Runs the business logic for an authenticated request, and again on a manual retry, so it must tolerate running twice.</summary>
         protected abstract Task ProcessAsync(AuthenticatedWebhookContext context, CancellationToken cancellation);
 
-        /// <summary>
-        /// Where secrets for a webhook registration come from. Defaults to the ERP database via
-        /// <see cref="ErpSecretProvider"/>; override to source them elsewhere.
-        /// </summary>
-        /// <param name="webhookId">The registration's <c>WebHook.WebHookID</c>.</param>
+        /// <summary>Creates the secret provider for a registration, defaulting to the Webhook Secrets screen.</summary>
         protected virtual IWebhookSecretProvider CreateSecretProvider(Guid webhookId) =>
             new ErpSecretProvider(webhookId);
         #endregion
 
         #region IWebhookHandler
-        /// <inheritdoc/>
+        // No ConfigureAwait(false) in here, because Acumatica flows tenant and PXTrace context across these awaits.
         public async Task HandleAsync(WebhookContext context, CancellationToken cancellation)
         {
             if (context is null)
@@ -121,9 +56,7 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
                 throw new ArgumentNullException(nameof(context));
             }
 
-            // Body first: an over-cap request must not cost a secret-provider read. And no
-            // ConfigureAwait(false) anywhere here - Acumatica flows tenant/PXTrace context across
-            // awaits, and detaching would run ProcessAsync outside it (Acuminator PX1099/PX1120).
+            // Body first, so an over-cap request costs no secret read.
             BoundedBodyRead read = await BoundedBodyReader.ReadAsync(
                 context.Request.Body,
                 _maxBodyLength,
@@ -146,9 +79,7 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
                 (GetType(), context.Definition.Id),
                 BuildRegistration);
 
-            // Per-request policy (the ERP-configured allowlist) is the provider's, applied here so
-            // admin edits take effect on its cache cadence - asked for as a capability so a
-            // replaced or decorated provider cannot silently drop the restriction.
+            // Refined per request so allowlist edits take effect without rebuilding the authenticator.
             IWebhookAuthenticator authenticator =
                 (registration.Provider as IAuthenticatorRefiner)?.Refine(registration.Authenticator)
                 ?? registration.Authenticator;
@@ -177,8 +108,7 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
 
             if (!result.Succeeded)
             {
-                // The failure code goes to the trace and never to the sender: a 401 that
-                // distinguishes "malformed" from "mismatched" is a decision oracle.
+                // The failure reason goes to the trace only, since a sender who can tell failures apart has an oracle.
                 PXTrace.WriteWarning(
                     "Webhook authentication failed: {0} (scheme {1}, webhook {2}, trace {3}).",
                     result.FailureCode,
@@ -194,11 +124,63 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
                 return;
             }
 
-            await ProcessAsync(new AuthenticatedWebhookContext(context, read.Body), cancellation);
+            try
+            {
+                await ProcessAsync(new AuthenticatedWebhookContext(context, read.Body), cancellation);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception failure)
+            {
+                // The exception stays in the trace and on the retry row, since the sender only ever sees one generic 500.
+                PXTrace.WriteError(
+                    "Webhook processing failed (webhook {0}, trace {1}, handler {2}): {3}",
+                    context.Definition.Id,
+                    context.TraceIdentifier,
+                    GetType().FullName,
+                    failure);
+
+                SaveForRetry(context, read.Body, authContext.ReceivedOn, failure);
+                Deny(context.Response, 500, "{\"error\":\"processing_failed\"}", null);
+            }
+        }
+        #endregion
+
+        #region Retries
+        /// <summary>Runs a stored authenticated body through <see cref="ProcessAsync"/> again without authenticating it.</summary>
+        internal Task ReplayAsync(WebhookContext replay, byte[] body, CancellationToken cancellation) =>
+            ProcessAsync(new AuthenticatedWebhookContext(replay, body), cancellation);
+
+        /// <summary>Stores the failed request for a manual retry on AS301010, tracing rather than throwing if the row cannot be saved.</summary>
+        private void SaveForRetry(WebhookContext context, byte[] body, DateTimeOffset receivedOn, Exception failure)
+        {
+            try
+            {
+                PXGraph.CreateInstance<AISIWebhookRetryStore>().SaveFailure(
+                    context.Definition.Id,
+                    GetType(),
+                    receivedOn,
+                    context.TraceIdentifier,
+                    context.Request.Method,
+                    context.Request.ContentType,
+                    body,
+                    failure.Message);
+            }
+            catch (Exception saveFailure)
+            {
+                PXTrace.WriteError(
+                    "Webhook processing failed and the retry row could not be saved (webhook {0}, trace {1}): {2}",
+                    context.Definition.Id,
+                    context.TraceIdentifier,
+                    saveFailure);
+            }
         }
         #endregion
 
         #region Internals
+        /// <summary>Creates and validates the authenticator and secret provider for one registration.</summary>
         private RegistrationEntry BuildRegistration((Type HandlerType, Guid WebhookId) key)
         {
             IWebhookSecretProvider provider = CreateSecretProvider(key.WebhookId);
@@ -208,9 +190,6 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
                 ?? throw new InvalidOperationException(
                     GetType().Name + ".CreateAuthenticator returned null.");
 
-            // The platform surfaces no request path, so a {path}-signing configuration could never
-            // verify a single request. Fail once, loudly, instead of per request as an apparent
-            // sender problem.
             if ((authenticator as IRequestPathDependent)?.RequiresRequestPath == true)
             {
                 throw new InvalidOperationException(
@@ -235,10 +214,10 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
             public IWebhookSecretProvider Provider { get; }
         }
 
+        /// <summary>Writes a denial response with an optional WWW-Authenticate challenge.</summary>
         private static void Deny(WebhookResponse response, int statusCode, string body, string? challenge)
         {
-            // Status and every header strictly before the first body write: CreateTextWriter
-            // flushes the response head, and anything set afterwards drops silently.
+            // Status and headers first, because the first body write flushes the head and later header writes are dropped.
             response.StatusCode = statusCode;
 
             if (challenge is object)
