@@ -7,13 +7,14 @@ using System.Threading;
 using System.Threading.Tasks;
 using AISI.AcumaticaWebhookAuthenticator.Authentication;
 using AISI.AcumaticaWebhookAuthenticator.Configuration;
+using AISI.AcumaticaWebhookAuthenticator.Deduplication;
 using AISI.AcumaticaWebhookAuthenticator.Diagnostics;
 using PX.Api.Webhooks;
 using PX.Data;
 
 namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
 {
-    /// <summary>An <see cref="IWebhookHandler"/> that authenticates each request before <see cref="ProcessAsync"/> sees it.</summary>
+    /// <summary>An <see cref="IWebhookHandler"/> that authenticates and deduplicates each request before <see cref="ProcessAsync"/> sees it.</summary>
     public abstract class AuthenticatedWebhookHandlerBase : IWebhookHandler
     {
         #region Construction and state
@@ -45,6 +46,9 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
         /// <summary>Creates the secret provider for a registration, defaulting to the Webhook Secrets screen.</summary>
         protected virtual IWebhookSecretProvider CreateSecretProvider(Guid webhookId) =>
             new ErpSecretProvider(webhookId);
+
+        /// <summary>Optional hook for senders whose event identifier lives in the body rather than a header.</summary>
+        protected virtual string? GetDeduplicationKey(AuthenticatedWebhookContext context) => null;
         #endregion
 
         #region IWebhookHandler
@@ -71,7 +75,7 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
                     context.Definition.Id,
                     context.TraceIdentifier);
 
-                Deny(context.Response, 413, "{\"error\":\"payload_too_large\"}", null);
+                WriteJsonResponse(context.Response, 413, "{\"error\":\"payload_too_large\"}");
                 return;
             }
 
@@ -116,17 +120,55 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
                     context.Definition.Id,
                     context.TraceIdentifier);
 
-                Deny(
+                WriteJsonResponse(
                     context.Response,
                     401,
                     "{\"error\":\"unauthorized\"}",
-                    (authenticator as IChallengeSource)?.Challenge);
+                    headerName: (authenticator as IChallengeSource)?.Challenge is object ? "WWW-Authenticate" : null,
+                    headerValue: (authenticator as IChallengeSource)?.Challenge);
                 return;
             }
 
+            DeduplicationOptions dedupOptions;
             try
             {
-                await ProcessAsync(new AuthenticatedWebhookContext(context, read.Body), cancellation);
+                dedupOptions = ErpDeduplicationPolicyProvider.GetPolicy(context.Definition.Id);
+            }
+            catch (Exception failure)
+            {
+                PXTrace.WriteError(
+                    "Webhook deduplication policy could not be loaded (webhook {0}, trace {1}): {2}",
+                    context.Definition.Id,
+                    context.TraceIdentifier,
+                    failure);
+                WriteJsonResponse(context.Response, 500, "{\"error\":\"processing_failed\"}");
+                return;
+            }
+
+            AuthenticatedWebhookContext authenticated = new AuthenticatedWebhookContext(context, read.Body);
+            WebhookDeliveryCoordinator coordinator = new WebhookDeliveryCoordinator(
+                new AISIWebhookDeliveryStore(),
+                onStoreError: (operation, failure) => PXTrace.WriteError(
+                    "Webhook delivery store failed while {0} (webhook {1}, trace {2}): {3}",
+                    operation,
+                    context.Definition.Id,
+                    context.TraceIdentifier,
+                    failure));
+
+            DeliveryExecutionResult delivery;
+            try
+            {
+                delivery = await coordinator.ExecuteAsync(
+                    context.Definition.Id,
+                    authContext,
+                    dedupOptions,
+                    GetType().FullName ?? GetType().Name,
+                    context.TraceIdentifier,
+                    context.Request.ContentType,
+                    () => GetDeduplicationKey(authenticated),
+                    token => ProcessAsync(authenticated, token),
+                    () => context.Response.StatusCode,
+                    cancellation);
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
@@ -134,16 +176,54 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
             }
             catch (Exception failure)
             {
-                // The exception stays in the trace and on the retry row, since the sender only ever sees one generic 500.
+                // Fail closed when the dedup claim itself cannot reach the database so duplicates cannot slip through.
                 PXTrace.WriteError(
-                    "Webhook processing failed (webhook {0}, trace {1}, handler {2}): {3}",
+                    "Webhook delivery claim failed (webhook {0}, trace {1}): {2}",
                     context.Definition.Id,
                     context.TraceIdentifier,
-                    GetType().FullName,
                     failure);
+                WriteJsonResponse(context.Response, 500, "{\"error\":\"processing_failed\"}");
+                return;
+            }
 
-                SaveForRetry(context, read.Body, authContext.ReceivedOn, failure);
-                Deny(context.Response, 500, "{\"error\":\"processing_failed\"}", null);
+            switch (delivery.Outcome)
+            {
+                case DeliveryExecutionOutcome.Duplicate:
+                    WriteJsonResponse(context.Response, 200, "{\"ok\":true,\"duplicate\":true}");
+                    return;
+
+                case DeliveryExecutionOutcome.SuspectedDuplicate:
+                    WriteJsonResponse(context.Response, 200, "{\"ok\":true,\"duplicate\":true,\"suspected\":true}");
+                    return;
+
+                case DeliveryExecutionOutcome.InProgress:
+                    WriteJsonResponse(
+                        context.Response,
+                        503,
+                        "{\"error\":\"processing_in_progress\"}",
+                        headerName: "Retry-After",
+                        headerValue: "5");
+                    return;
+
+                case DeliveryExecutionOutcome.Failed:
+                    // The exception stays in the trace and on the retry row; only acknowledge 202 when the retry row actually persisted.
+                    PXTrace.WriteError(
+                        "Webhook processing failed (webhook {0}, trace {1}, handler {2}): {3}",
+                        context.Definition.Id,
+                        context.TraceIdentifier,
+                        GetType().FullName,
+                        delivery.Failure);
+
+                    if (dedupOptions.FailureResponse == FailureResponseMode.Accepted202 && delivery.FailurePersisted)
+                    {
+                        WriteJsonResponse(context.Response, 202, "{\"accepted\":true,\"queuedForRetry\":true}");
+                    }
+                    else
+                    {
+                        WriteJsonResponse(context.Response, 500, "{\"error\":\"processing_failed\"}");
+                    }
+
+                    return;
             }
         }
         #endregion
@@ -152,35 +232,9 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
         /// <summary>Runs a stored authenticated body through <see cref="ProcessAsync"/> again without authenticating it.</summary>
         internal Task ReplayAsync(WebhookContext replay, byte[] body, CancellationToken cancellation) =>
             ProcessAsync(new AuthenticatedWebhookContext(replay, body), cancellation);
-
-        /// <summary>Stores the failed request for a manual retry on AS301010, tracing rather than throwing if the row cannot be saved.</summary>
-        private void SaveForRetry(WebhookContext context, byte[] body, DateTimeOffset receivedOn, Exception failure)
-        {
-            try
-            {
-                PXGraph.CreateInstance<AISIWebhookRetryStore>().SaveFailure(
-                    context.Definition.Id,
-                    GetType(),
-                    receivedOn,
-                    context.TraceIdentifier,
-                    context.Request.Method,
-                    context.Request.ContentType,
-                    body,
-                    failure.Message);
-            }
-            catch (Exception saveFailure)
-            {
-                PXTrace.WriteError(
-                    "Webhook processing failed and the retry row could not be saved (webhook {0}, trace {1}): {2}",
-                    context.Definition.Id,
-                    context.TraceIdentifier,
-                    saveFailure);
-            }
-        }
         #endregion
 
         #region Internals
-        /// <summary>Creates and validates the authenticator and secret provider for one registration.</summary>
         private RegistrationEntry BuildRegistration((Type HandlerType, Guid WebhookId) key)
         {
             IWebhookSecretProvider provider = CreateSecretProvider(key.WebhookId);
@@ -214,15 +268,19 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
             public IWebhookSecretProvider Provider { get; }
         }
 
-        /// <summary>Writes a denial response with an optional WWW-Authenticate challenge.</summary>
-        private static void Deny(WebhookResponse response, int statusCode, string body, string? challenge)
+        private static void WriteJsonResponse(
+            WebhookResponse response,
+            int statusCode,
+            string body,
+            string? headerName = null,
+            string? headerValue = null)
         {
             // Status and headers first, because the first body write flushes the head and later header writes are dropped.
             response.StatusCode = statusCode;
 
-            if (challenge is object)
+            if (headerName is object && headerValue is object)
             {
-                response.Headers["WWW-Authenticate"] = challenge;
+                response.Headers[headerName] = headerValue;
             }
 
             using (TextWriter writer = response.CreateTextWriter())

@@ -1,10 +1,12 @@
-<Customization level="0" description="Webhook authentication: secrets screen, DAC-backed secret storage, IP allowlists, manual retries" product-version="25.200">
+<Customization level="0" description="Webhook authentication: secrets screen, DAC-backed secret storage, IP allowlists, deduplication, manual retries" product-version="25.200">
   <File AppRelativePath="Bin\AISI.AcumaticaWebhookAuthenticator.Acumatica.dll" FileID="2b511cf8-58d3-46a2-958d-1d0d5453ec7d" />
   <File AppRelativePath="Bin\AISI.AcumaticaWebhookAuthenticator.Core.dll" FileID="c968a5ee-a7c2-4249-8762-7d0a74d6a969" />
   <PerTenantFile AppRelativePath="screens\AS\AS301000\AS301000.html" ScreenId="AS301000" FileID="3009409d-b2e9-48ef-9445-5fc3c895a295" />
   <PerTenantFile AppRelativePath="screens\AS\AS301000\AS301000.ts" ScreenId="AS301000" FileID="4d889521-5f56-4355-9c13-2570d3f1cf60" />
   <PerTenantFile AppRelativePath="screens\AS\AS301010\AS301010.html" ScreenId="AS301010" FileID="510a6b7c-8d9e-4f0a-b1c2-d3e4f5061728" />
   <PerTenantFile AppRelativePath="screens\AS\AS301010\AS301010.ts" ScreenId="AS301010" FileID="621b7c8d-9e0f-401b-c2d3-e4f506172839" />
+  <PerTenantFile AppRelativePath="screens\SM\SM304000\extensions\SM304000_AISIDeduplication.html" ScreenId="SM304000" FileID="732c8d9e-af10-412c-d3e4-f5061728394a" />
+  <PerTenantFile AppRelativePath="screens\SM\SM304000\extensions\SM304000_AISIDeduplication.ts" ScreenId="SM304000" FileID="843d9eaf-b021-423d-e4f5-061728394a5b" />
   <ScreenWithRights AccessRightsMergeRule="GrantAll">
     <data-set>
       <relations format-version="4" relations-version="20250701" main-table="SiteMap">
@@ -142,6 +144,45 @@
     </index>
   </table>]]></CDATA>
   </Sql>
+  <Table TableName="WebHook">
+    <Column TableName="WebHook" ColumnName="UsrUseDefaultDedup" ColumnType="bool" AllowNull="True" IsNewColumn="True" />
+    <Column TableName="WebHook" ColumnName="UsrDeduplicationHeader" ColumnType="string" AllowNull="True" MaxLength="64" IsNewColumn="True" IsUnicode="False" />
+    <Column TableName="WebHook" ColumnName="UsrIdDedupWindowHours" ColumnType="int" AllowNull="True" IsNewColumn="True" />
+    <Column TableName="WebHook" ColumnName="UsrBodyHashDedupWindowMinutes" ColumnType="int" AllowNull="True" IsNewColumn="True" />
+    <Column TableName="WebHook" ColumnName="UsrFailureResponse" ColumnType="string" AllowNull="True" MaxLength="1" IsNewColumn="True" IsUnicode="False" IsFixed="True" />
+  </Table>
+  <Sql TableName="AISIWebhookDedup" TableSchemaXml="#CDATA">
+    <CDATA name="TableSchemaXml"><![CDATA[<table name="AISIWebhookDedup">
+    <col name="CompanyID" type="Int" default="Zero" />
+    <col name="WebHookID" type="UniqueIdentifier" />
+    <col name="KeyHash" type="Char(64)" />
+    <col name="KeySource" type="Char(1)" />
+    <col name="DeduplicationKey" type="NVarChar(256)" nullable="true" />
+    <col name="Status" type="Char(1)" />
+    <col name="ClaimToken" type="UniqueIdentifier" />
+    <col name="ClaimedOn" type="DateTime" />
+    <col name="ExpiresOn" type="DateTime" />
+    <col name="LastSeenOn" type="DateTime" />
+    <col name="DuplicateCount" type="Int" default="Zero" />
+    <col name="RetryID" type="Int" nullable="true" />
+    <col name="tstamp" type="Timestamp" />
+    <col name="CreatedByID" type="UniqueIdentifier" />
+    <col name="CreatedByScreenID" type="Char(8)" />
+    <col name="CreatedDateTime" type="DateTime" />
+    <col name="LastModifiedByID" type="UniqueIdentifier" />
+    <col name="LastModifiedByScreenID" type="Char(8)" />
+    <col name="LastModifiedDateTime" type="DateTime" />
+    <index name="AISIWebhookDedup_PK" clustered="true" primary="true" unique="true">
+      <col name="CompanyID" />
+      <col name="WebHookID" />
+      <col name="KeyHash" />
+    </index>
+    <index name="AISIWebhookDedup_ExpiresOn">
+      <col name="CompanyID" />
+      <col name="ExpiresOn" />
+    </index>
+  </table>]]></CDATA>
+  </Sql>
   <Sql TableName="AISIWebhookRetry" TableSchemaXml="#CDATA">
     <CDATA name="TableSchemaXml"><![CDATA[<table name="AISIWebhookRetry">
     <col name="CompanyID" type="Int" default="Zero" />
@@ -149,6 +190,10 @@
     <col name="WebHookID" type="UniqueIdentifier" />
     <col name="ReceivedOn" type="DateTime" />
     <col name="Status" type="Char(1)" />
+    <col name="KeyHash" type="Char(64)" nullable="true" />
+    <col name="KeySource" type="Char(1)" nullable="true" />
+    <col name="DeduplicationKey" type="NVarChar(256)" nullable="true" />
+    <col name="OriginalRetryID" type="Int" nullable="true" />
     <col name="AttemptCount" type="Int" default="Zero" />
     <col name="LastAttemptOn" type="DateTime" nullable="true" />
     <col name="TraceIdentifier" type="VarChar(64)" nullable="true" />
@@ -177,6 +222,11 @@
     <index name="AISIWebhookRetry_WebHook">
       <col name="CompanyID" />
       <col name="WebHookID" />
+    </index>
+    <index name="AISIWebhookRetry_KeyHash">
+      <col name="CompanyID" />
+      <col name="WebHookID" />
+      <col name="KeyHash" />
     </index>
   </table>]]></CDATA>
   </Sql>

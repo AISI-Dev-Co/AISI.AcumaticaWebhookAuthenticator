@@ -1,6 +1,6 @@
 -- Copyright (c) 2026 AISI Dev Co. Licensed under the MIT License.
 
--- Development databases only, because the customization package's Sql item creates this table on publish.
+-- Development databases only, because the customization package's Sql item creates or updates this table on publish.
 
 IF OBJECT_ID('dbo.AISIWebhookRetry') IS NULL
 BEGIN
@@ -10,6 +10,10 @@ BEGIN
         [WebHookID]              UNIQUEIDENTIFIER NOT NULL,
         [ReceivedOn]             DATETIME         NOT NULL,
         [Status]                 CHAR(1)          NOT NULL DEFAULT 'P',
+        [KeyHash]                CHAR(64)         NULL,
+        [KeySource]              CHAR(1)          NULL,
+        [DeduplicationKey]       NVARCHAR(256)    NULL,
+        [OriginalRetryID]        INT              NULL,
         [AttemptCount]           INT              NOT NULL DEFAULT 0,
         [LastAttemptOn]          DATETIME         NULL,
         [TraceIdentifier]        VARCHAR(64)      NULL,
@@ -32,4 +36,36 @@ BEGIN
 
     CREATE INDEX [AISIWebhookRetry_Status] ON [dbo].[AISIWebhookRetry] ([CompanyID], [Status], [ReceivedOn]);
     CREATE INDEX [AISIWebhookRetry_WebHook] ON [dbo].[AISIWebhookRetry] ([CompanyID], [WebHookID]);
+    CREATE INDEX [AISIWebhookRetry_KeyHash] ON [dbo].[AISIWebhookRetry] ([CompanyID], [WebHookID], [KeyHash]);
+END
+ELSE
+BEGIN
+    IF COL_LENGTH('dbo.AISIWebhookRetry', 'KeyHash') IS NULL
+    BEGIN
+        ALTER TABLE [dbo].[AISIWebhookRetry] ADD [KeyHash] CHAR(64) NULL;
+    END
+
+    IF COL_LENGTH('dbo.AISIWebhookRetry', 'KeySource') IS NULL
+    BEGIN
+        ALTER TABLE [dbo].[AISIWebhookRetry] ADD [KeySource] CHAR(1) NULL;
+    END
+
+    IF COL_LENGTH('dbo.AISIWebhookRetry', 'DeduplicationKey') IS NULL
+    BEGIN
+        ALTER TABLE [dbo].[AISIWebhookRetry] ADD [DeduplicationKey] NVARCHAR(256) NULL;
+    END
+
+    IF COL_LENGTH('dbo.AISIWebhookRetry', 'OriginalRetryID') IS NULL
+    BEGIN
+        ALTER TABLE [dbo].[AISIWebhookRetry] ADD [OriginalRetryID] INT NULL;
+    END
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM sys.indexes
+        WHERE object_id = OBJECT_ID('dbo.AISIWebhookRetry')
+          AND name = 'AISIWebhookRetry_KeyHash')
+    BEGIN
+        CREATE INDEX [AISIWebhookRetry_KeyHash] ON [dbo].[AISIWebhookRetry] ([CompanyID], [WebHookID], [KeyHash]);
+    END
 END

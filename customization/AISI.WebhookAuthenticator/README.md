@@ -14,9 +14,11 @@ assemblies.
 | `Bin/AISI.AcumaticaWebhookAuthenticator.Acumatica.dll` | `src/AISI.AcumaticaWebhookAuthenticator.Acumatica`, built against a site `Bin` | `File` |
 | `screens/AS/AS301000/AS301000.ts` / `.html` | [/screens/AS/AS301000](../../screens/AS/AS301000) | `PerTenantFile` |
 | `screens/AS/AS301010/AS301010.ts` / `.html` | [/screens/AS/AS301010](../../screens/AS/AS301010) | `PerTenantFile` |
+| `screens/SM/SM304000/extensions/SM304000_AISIDeduplication.ts` / `.html` | [/screens/SM/SM304000/extensions](../../screens/SM/SM304000/extensions) | `PerTenantFile` |
 
-`project.xml` also carries the `Sql` table schemas for `AISIWebhookSecret` and
-`AISIWebhookRetry`, plus a site map node and access rights (`ScreenWithRights`) for each screen.
+`project.xml` also carries the `Table` extension columns for `WebHook`, the `Sql` table schemas for
+`AISIWebhookSecret`, `AISIWebhookDedup` and `AISIWebhookRetry`, plus a site map node and access
+rights (`ScreenWithRights`) for each custom screen.
 Publishing creates the tables, registers the screens and grants the roles with no manual SQL.
 Each site map node opens the Modern UI screen (`SelectedUI="D"`,
 `~/Scripts/Screens/<ScreenID>.html`); publishing compiles it from the `PerTenantFile` HTML/TS.
@@ -40,8 +42,9 @@ Then stage the layout in the table above and zip it, from the repository root:
 ```bash
 STAGE=$(mktemp -d)
 cp -r customization/AISI.WebhookAuthenticator/project.xml customization/AISI.WebhookAuthenticator/Bin "$STAGE/"
-mkdir -p "$STAGE/screens/AS"
+mkdir -p "$STAGE/screens/AS" "$STAGE/screens/SM/SM304000"
 cp -r screens/AS/AS301000 screens/AS/AS301010 "$STAGE/screens/AS/"
+cp -r screens/SM/SM304000/extensions "$STAGE/screens/SM/SM304000/"
 ZIP="$PWD/AISI.WebhookAuthenticator.zip"
 (cd "$STAGE" && zip -r "$ZIP" .)
 unzip -l AISI.WebhookAuthenticator.zip | grep -Ei 'PX\..*\.dll' && echo "PX assembly in the zip - do not ship it"

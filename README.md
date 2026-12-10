@@ -44,8 +44,9 @@ to your code.
   trusted proxy
 - **A signature debugger** — `WebhookSignatureTester` shows what was signed, what was expected
   and what arrived
-- **Manual retries** — when your code throws after a request authenticated, the body is kept and
-  an administrator replays it on Webhook Retries (AS301010)
+- **Deduplication and manual retries** — atomic per-webhook deduplication configured on SM304000
+  (explicit ID header, code-level body ID hook, or SHA-256 fallback) unified with the Webhook
+  Retries delivery log (AS301010)
 
 ## Getting started
 
@@ -193,35 +194,83 @@ new IpAllowlistAuthenticator(
 > from the *right*; everything left of that is the sender's to invent and is ignored. This is
 > defence in depth on top of a signature scheme, not authentication.
 
-## Manual retries
+## Deduplication and manual retries
 
-When `ProcessAsync` throws after the request authenticated, the base class stores the body in
-`AISIWebhookRetry` ([schema](sql/AISIWebhookRetry.sql)) and answers `500`
-`{"error":"processing_failed"}`; the exception goes to the trace and the row, never to the sender.
-Requests that fail authentication (`401`) or exceed the body cap (`413`) are never stored, and
-neither is a cancelled request.
+Every authenticated request runs through a single delivery lifecycle backed by
+`AISIWebhookDedup` ([schema](sql/AISIWebhookDedup.sql)) and `AISIWebhookRetry`
+([schema](sql/AISIWebhookRetry.sql)). Deduplication is **opt-in per webhook** on **Webhooks**
+(SM304000, [columns](sql/WebHookExt.sql)), so existing webhooks are never silently changed on
+upgrade:
 
-On **Webhook Retries** (AS301010), **Retry** or **Retry All** runs `ProcessAsync` again on the
-stored body, method and content type. A success marks the row Succeeded and drops it from the
-screen; a failure counts the attempt and records the new error. In code,
-`AISIWebhookRetryProc.ReplayAsync(row, cancellation)` does the same for one row. A row that
-another administrator already retried or discarded is refused rather than replayed.
+- **Use Default: 72h ID / 15-min SHA-256** (`UsrUseDefaultDedup`) — tick to enable deduplication
+  with the default 72-hour explicit-ID window and 15-minute SHA-256 body-hash fallback. Leave
+  unticked to configure explicit windows (blank or `0` leaves that mode off).
+- **Webhook ID Header** (`UsrDeduplicationHeader`) — the sender's stable delivery/event header
+  (e.g. `X-GitHub-Delivery`, `X-Shopify-Webhook-Id`, `webhook-id`). Leave blank to fall back to a
+  SHA-256 hash of the verified request body.
+- **ID Dedup Window (Hours)** (`UsrIdDedupWindowHours`) — retention for explicit IDs (`0` or blank
+  disables ID deduplication unless **Use Default** is ticked).
+- **Body Hash Window (Minutes)** (`UsrBodyHashDedupWindowMinutes`) — tighter retention for the
+  SHA-256 fallback (`0` or blank disables body-hash deduplication unless **Use Default** is ticked).
+- **Failure Response** (`UsrFailureResponse`) — what HTTP status to return when `ProcessAsync`
+  throws after saving the delivery as **Needs Processing**: defaults to `202 Accepted` (Acumatica
+  owns retries on AS301010 and senders like Shopify/WooCommerce will not auto-disable the webhook),
+  or `500 Server Error` if you want the sender to retry automatically. If saving the retry row
+  itself fails, the handler always falls back to `500` so no delivery is silently acknowledged.
 
-**Discard** marks the ticked rows Discarded after a confirmation: they leave the screen and are
-never retried, but their bodies stay in the table. Use it for a body that can never succeed, or
-for rows left behind when a webhook registration is deleted.
+For senders whose event ID lives in the JSON body (such as Stripe's `evt_…`), override
+`GetDeduplicationKey(AuthenticatedWebhookContext)` on your handler — a non-blank return takes
+precedence over the header setting and uses the explicit ID window.
 
-A retry is not the original request:
+How incoming deliveries are handled after authentication:
+
+- **New or expired key:** claimed as `Processing` in `AISIWebhookDedup` with a 5-minute lease. On
+  success, the delivery moves to `Succeeded` and its stored `Body` is cleared so completed traffic
+  does not bloat SQL Server or retain PII. If `ProcessAsync` throws, the delivery moves to
+  **Needs Processing** (`P`) with its verified body kept, and responds with the configured failure
+  status (`202` by default, or `500`).
+- **Sender retry of a `Needs Processing` delivery:** reclaims the existing row instead of creating a
+  clone. Repeated failures increment `Attempts` on the same row; a subsequent success flips it to
+  `Succeeded` (clearing `Body`) so no ghost row remains on AS301010.
+- **Duplicate within the window:** never re-runs `ProcessAsync`, keeps the verified body on the
+  audit row so a misconfigured **Webhook ID Header** can still be recovered on AS301010, and
+  answers `200 OK` so the sender stops retrying:
+  - Explicit ID match → logged as `Duplicate`, returning `{"ok":true,"duplicate":true}`.
+  - SHA-256 fallback match → logged as `Suspected Duplicate` with `Original Delivery ID` linked,
+    returning `{"ok":true,"duplicate":true,"suspected":true}`. If a configured **Webhook ID Header**
+    was missing on the request, `Key Source` shows *Body Hash (ID Header Missing)*.
+- **Concurrent duplicate while `Processing`:** answers `503` `{"error":"processing_in_progress"}`
+  with `Retry-After: 5` rather than running concurrently. Crashed claims auto-recover after the
+  5-minute lease expires, and stale workers are fenced out by their claim token.
+
+On **Webhook Retries** (AS301010), filter by **Status** (defaults to `Needs Processing`) and
+**Webhook**:
+
+- **Needs Processing:** **Retry** or **Retry All** claims the row, runs `ProcessAsync`, clears
+  `Body` on success, and marks `AISIWebhookDedup` `Succeeded` so late sender retries are blocked.
+  **Discard** marks the row and its dedup entry `Discarded` so late sender retries do not resurrect
+  it.
+- **Suspected Duplicate / Duplicate / Processing:** **Retry** (selected rows only — **Retry All** is
+  disabled) lets an administrator replay a genuine repeat payload, recover deliveries caught by a
+  misconfigured ID header, or recover a crashed `Processing` row past its 5-minute lease;
+  **Discard** clears selected rows from the queue.
+- **Succeeded / Discarded:** read-only audit views (`Succeeded` rows have their `Body` cleared).
+
+Requests that fail authentication (`401`) or exceed the body cap (`413`) are never claimed or
+stored, and a cancelled fresh request releases its claim cleanly.
+
+A manual retry is not the original request:
 
 - It does not authenticate again — the body already verified once.
 - Headers, query string and caller IP were not stored, so a handler that reads
   `context.Request.Headers` sees an empty collection.
 - It runs as the administrator who pressed Retry, inside the processing operation.
-- Write `ProcessAsync` to tolerate running twice for the same body: a failure after a partial
-  side effect, or two administrators retrying the same row, both replay it.
+- Write `ProcessAsync` to tolerate at-least-once delivery if a failure occurs after a partial side
+  effect.
 
-Bodies are stored unencrypted and never shown on the screen; access is Administrator and
-Customizer, the same as Webhook Secrets. Succeeded and Discarded rows stay in the table for audit.
+Unprocessed bodies are stored unencrypted and never shown on the screen; access is Administrator and
+Customizer, the same as Webhook Secrets. Expired terminal entries in `AISIWebhookDedup` are pruned
+automatically in bounded batches; `AISIWebhookRetry` rows stay in the table for audit.
 
 ## Debugging a mismatch
 
