@@ -48,30 +48,61 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
         public const string EncodingStandardWebhooks = "Standard Webhooks (whsec_)";
         #endregion
 
+        #region Deduplication validation
+        public const string DeduplicationHeaderInvalid =
+            "The webhook ID header must be a valid HTTP header name (token characters only, up to 64 characters).";
+
+        public const string FailureResponseAccepted = "202 Accepted (Retry in Acumatica)";
+
+        public const string FailureResponseServerError = "500 Server Error (Sender Retries)";
+        #endregion
+
         #region Retries
         public const string RetryNotSaved = "The webhook retry row could not be saved.";
 
-        public const string RetryMissing = "Webhook retry {0} was not found.";
+        public const string RetryMissing = "Webhook delivery {0} was not found.";
 
         public const string RetryHandlerMissing =
             "Handler type {0} is not loaded. Publish the customization that contains it, then retry.";
 
         public const string RetryHandlerInvalid = "Type {0} is not an authenticated webhook handler with a public parameterless constructor.";
 
-        public const string RetryNotPending = "Webhook retry {0} is no longer pending; refresh the screen.";
+        public const string RetryNotPending = "Webhook delivery {0} is no longer actionable; refresh the screen.";
 
-        public const string SelectRetriesFirst = "Select at least one webhook retry.";
+        public const string RetryInProgress = "Webhook delivery {0} is currently being processed; refresh the screen.";
+
+        public const string RetryReturnedErrorStatus = "Handler returned HTTP status {0} during replay.";
+
+        public const string SelectRetriesFirst = "Select at least one webhook delivery.";
 
         public const string DiscardConfirm =
-            "Discard the selected webhook retries? They will never be retried, and the stored bodies stay in the database.";
+            "Discard the selected webhook deliveries? They will never be retried, and the stored bodies stay in the database.";
         #endregion
 
         #region Retry status labels
-        public const string RetryStatusPending = "Pending";
+        public const string RetryStatusPending = "Needs Processing";
+
+        public const string RetryStatusProcessing = "Processing";
 
         public const string RetryStatusSucceeded = "Succeeded";
 
         public const string RetryStatusDiscarded = "Discarded";
+
+        public const string RetryStatusDuplicate = "Duplicate";
+
+        public const string RetryStatusSuspectedDuplicate = "Suspected Duplicate";
+
+        public const string RetryStatusAll = "All";
+        #endregion
+
+        #region Key source labels
+        public const string KeySourceIdHeader = "Webhook ID Header";
+
+        public const string KeySourceHandler = "Handler Key";
+
+        public const string KeySourceBodyHash = "Body Hash (SHA-256)";
+
+        public const string KeySourceBodyHashHeaderMissing = "Body Hash (ID Header Missing)";
         #endregion
     }
 }

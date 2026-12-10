@@ -1,6 +1,7 @@
 // Copyright (c) 2026 AISI Dev Co. Licensed under the MIT License.
 
 using System;
+using AISI.AcumaticaWebhookAuthenticator.Deduplication;
 using PX.Data;
 using PX.Data.BQL;
 using PX.Data.ReferentialIntegrity.Attributes;
@@ -8,15 +9,23 @@ using WebHook = PX.Api.Webhooks.DAC.WebHook;
 
 namespace AISI.AcumaticaWebhookAuthenticator.Acumatica.DAC
 {
-    /// <summary>An authenticated webhook body whose processing threw, kept for an administrator to retry on AS301010.</summary>
+    /// <summary>An authenticated webhook delivery tracked for audit, deduplication review, or manual retry on AS301010.</summary>
     [Serializable]
     [PXCacheName("Webhook Retry")]
     public class AISIWebhookRetry : PXBqlTable, IBqlTable
     {
         #region Constants
         public const string StatusPending = "P";
+        public const string StatusProcessing = "R";
         public const string StatusSucceeded = "S";
         public const string StatusDiscarded = "D";
+        public const string StatusDuplicate = "U";
+        public const string StatusSuspectedDuplicate = "Q";
+
+        public const string KeySourceHandler = "H";
+        public const string KeySourceIdHeader = "I";
+        public const string KeySourceBodyHash = "B";
+        public const string KeySourceBodyHashHeaderMissing = "M";
 
         public const int HandlerTypeLength = 256;
         public const int TraceIdentifierLength = 64;
@@ -30,6 +39,48 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica.DAC
             {
             }
         }
+
+        public class statusSucceeded : BqlString.Constant<statusSucceeded>
+        {
+            public statusSucceeded() : base(StatusSucceeded)
+            {
+            }
+        }
+
+        public class statusDiscarded : BqlString.Constant<statusDiscarded>
+        {
+            public statusDiscarded() : base(StatusDiscarded)
+            {
+            }
+        }
+
+        public class statusSuspectedDuplicate : BqlString.Constant<statusSuspectedDuplicate>
+        {
+            public statusSuspectedDuplicate() : base(StatusSuspectedDuplicate)
+            {
+            }
+        }
+
+        public static string ToKeySourceCode(DeduplicationKeySource source)
+        {
+            switch (source)
+            {
+                case DeduplicationKeySource.Handler:
+                    return KeySourceHandler;
+                case DeduplicationKeySource.IdHeader:
+                    return KeySourceIdHeader;
+                case DeduplicationKeySource.BodyHash:
+                    return KeySourceBodyHash;
+                case DeduplicationKeySource.BodyHashHeaderMissing:
+                    return KeySourceBodyHashHeaderMissing;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(source), source, "Unknown deduplication key source.");
+            }
+        }
+
+        public static bool IsExplicitKeySourceCode(string? code) =>
+            string.Equals(code, KeySourceHandler, StringComparison.Ordinal) ||
+            string.Equals(code, KeySourceIdHeader, StringComparison.Ordinal);
         #endregion
 
         #region Keys
@@ -57,7 +108,7 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica.DAC
 
         #region RetryID
         [PXDBIdentity(IsKey = true)]
-        [PXUIField(DisplayName = "Retry ID", Enabled = false, Visible = false)]
+        [PXUIField(DisplayName = "Delivery ID", Enabled = false)]
         public virtual int? RetryID { get; set; }
         public abstract class retryID : BqlInt.Field<retryID> { }
         #endregion
@@ -88,11 +139,70 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica.DAC
         [PXDBString(1, IsFixed = true, IsUnicode = false)]
         [PXDefault(StatusPending)]
         [PXStringList(
-            new[] { StatusPending, StatusSucceeded, StatusDiscarded },
-            new[] { Messages.RetryStatusPending, Messages.RetryStatusSucceeded, Messages.RetryStatusDiscarded })]
+            new[]
+            {
+                StatusPending,
+                StatusProcessing,
+                StatusSucceeded,
+                StatusDiscarded,
+                StatusDuplicate,
+                StatusSuspectedDuplicate,
+            },
+            new[]
+            {
+                Messages.RetryStatusPending,
+                Messages.RetryStatusProcessing,
+                Messages.RetryStatusSucceeded,
+                Messages.RetryStatusDiscarded,
+                Messages.RetryStatusDuplicate,
+                Messages.RetryStatusSuspectedDuplicate,
+            })]
         [PXUIField(DisplayName = "Status", Enabled = false)]
         public virtual string? Status { get; set; }
         public abstract class status : BqlString.Field<status> { }
+        #endregion
+
+        #region KeyHash
+        [PXDBString(Deduplication.DeduplicationKey.KeyHashLength, IsFixed = true, IsUnicode = false)]
+        [PXUIField(Visible = false, Enabled = false)]
+        public virtual string? KeyHash { get; set; }
+        public abstract class keyHash : BqlString.Field<keyHash> { }
+        #endregion
+
+        #region KeySource
+        [PXDBString(1, IsFixed = true, IsUnicode = false)]
+        [PXStringList(
+            new[]
+            {
+                KeySourceIdHeader,
+                KeySourceHandler,
+                KeySourceBodyHash,
+                KeySourceBodyHashHeaderMissing,
+            },
+            new[]
+            {
+                Messages.KeySourceIdHeader,
+                Messages.KeySourceHandler,
+                Messages.KeySourceBodyHash,
+                Messages.KeySourceBodyHashHeaderMissing,
+            })]
+        [PXUIField(DisplayName = "Key Source", Enabled = false)]
+        public virtual string? KeySource { get; set; }
+        public abstract class keySource : BqlString.Field<keySource> { }
+        #endregion
+
+        #region DeduplicationKey
+        [PXDBString(DeduplicationOptions.MaxKeyDisplayLength, IsUnicode = true)]
+        [PXUIField(DisplayName = "Deduplication Key", Enabled = false)]
+        public virtual string? DeduplicationKey { get; set; }
+        public abstract class deduplicationKey : BqlString.Field<deduplicationKey> { }
+        #endregion
+
+        #region OriginalRetryID
+        [PXDBInt]
+        [PXUIField(DisplayName = "Original Delivery ID", Enabled = false)]
+        public virtual int? OriginalRetryID { get; set; }
+        public abstract class originalRetryID : BqlInt.Field<originalRetryID> { }
         #endregion
 
         #region AttemptCount

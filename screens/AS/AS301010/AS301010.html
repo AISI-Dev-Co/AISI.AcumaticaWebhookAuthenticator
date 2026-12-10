@@ -1,3 +1,9 @@
 <template>
+    <qp-template name="17-17-14" id="Filter_form" wg-container class="equal-height">
+        <qp-fieldset id="Filter_first" slot="A" view.bind="Filter">
+            <field name="Status"></field>
+            <field name="WebHookID"></field>
+        </qp-fieldset>
+    </qp-template>
     <qp-grid id="grid" wg-container="Retries_grid" view.bind="Retries"></qp-grid>
 </template>

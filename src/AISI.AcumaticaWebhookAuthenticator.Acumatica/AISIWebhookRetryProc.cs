@@ -9,25 +9,35 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using AISI.AcumaticaWebhookAuthenticator.Acumatica.DAC;
+using AISI.AcumaticaWebhookAuthenticator.Deduplication;
 using PX.Data;
+using PX.Data.BQL;
 using PX.Data.BQL.Fluent;
 
 namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
 {
-    /// <summary>Webhook Retries screen (AS301010), which replays stored authenticated bodies through their original handler.</summary>
+    /// <summary>Webhook Retries screen (AS301010), which inspects deliveries and replays failed or duplicate bodies.</summary>
     public class AISIWebhookRetryProc : PXGraph<AISIWebhookRetryProc>
     {
         #region Selects
+        public PXFilter<AISIWebhookRetryFilter> Filter = null!;
+
         public SelectFrom<AISIWebhookRetry>
-            .Where<AISIWebhookRetry.status.IsEqual<AISIWebhookRetry.statusPending>>
+            .Where<
+                Brackets<AISIWebhookRetryFilter.status.FromCurrent.IsEqual<AISIWebhookRetryFilter.statusAll>
+                    .Or<Brackets<AISIWebhookRetryFilter.status.FromCurrent.IsNull
+                        .And<AISIWebhookRetry.status.IsEqual<AISIWebhookRetry.statusPending>>>>
+                    .Or<AISIWebhookRetry.status.IsEqual<AISIWebhookRetryFilter.status.FromCurrent>>>
+                .And<Brackets<AISIWebhookRetryFilter.webHookID.FromCurrent.IsNull
+                    .Or<AISIWebhookRetry.webHookID.IsEqual<AISIWebhookRetryFilter.webHookID.FromCurrent>>>>>
             .OrderBy<AISIWebhookRetry.receivedOn.Asc>
-            .ProcessingView Retries = null!;
+            .ProcessingView.FilteredBy<AISIWebhookRetryFilter> Retries = null!;
         #endregion
 
         #region Actions
-        public PXCancel<AISIWebhookRetry> Cancel = null!;
+        public PXCancel<AISIWebhookRetryFilter> Cancel = null!;
 
-        public PXAction<AISIWebhookRetry> Discard = null!;
+        public PXAction<AISIWebhookRetryFilter> Discard = null!;
 
         // Modern UI shows a custom action only when it is placed on the main toolbar explicitly.
         [PXButton(CommitChanges = true, DisplayOnMainToolbar = true)]
@@ -37,7 +47,7 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
         {
             List<int> selected = Retries.Cache.Cached
                 .Cast<AISIWebhookRetry>()
-                .Where(row => row.Selected == true && row.RetryID is int)
+                .Where(row => row.Selected == true && row.RetryID is int && IsActionableStatus(row.Status))
                 .Select(row => row.RetryID!.Value)
                 .ToList();
 
@@ -51,7 +61,7 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
                 return adapter.Get();
             }
 
-            PXGraph.CreateInstance<AISIWebhookRetryStore>().Discard(selected);
+            AISIWebhookRetryStore.Discard(selected);
 
             Retries.Cache.Clear();
             Retries.Cache.ClearQueryCache();
@@ -65,6 +75,21 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
             Retries.SetProcessCaption("Retry");
             Retries.SetProcessAllCaption("Retry All");
             Retries.SetAsyncProcessDelegate(RetryPending);
+        }
+        #endregion
+
+        #region Events
+        protected virtual void _(Events.RowSelected<AISIWebhookRetryFilter> e)
+        {
+            string status = e.Row?.Status ?? AISIWebhookRetry.StatusPending;
+            bool isPending = string.Equals(status, AISIWebhookRetry.StatusPending, StringComparison.Ordinal);
+            bool isAll = string.Equals(status, AISIWebhookRetryFilter.StatusAll, StringComparison.Ordinal);
+            bool actionable = isAll || IsActionableStatus(status);
+
+            Retries.SetProcessEnabled(actionable);
+            // Retry All stays disabled outside Needs Processing so duplicates or crashed rows are never bulk-replayed by accident.
+            Retries.SetProcessAllEnabled(isPending);
+            Discard.SetEnabled(actionable);
         }
         #endregion
 
@@ -106,36 +131,172 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
 
             int retryId = row.RetryID!.Value;
 
-            // Re-read so a row discarded or retried by someone else since the grid loaded is never replayed.
+            // Re-read so a row discarded, retried, or currently running elsewhere is never replayed concurrently.
             AISIWebhookRetry? current = PXGraph.CreateInstance<AISIWebhookRetryStore>().FindCurrent(retryId);
-            if (current?.Status != AISIWebhookRetry.StatusPending)
+            if (current is null)
+            {
+                throw new PXException(Messages.RetryMissing, retryId);
+            }
+
+            string status = current.Status ?? string.Empty;
+            if (!IsActionableStatus(status))
             {
                 throw new PXException(Messages.RetryNotPending, retryId);
             }
 
+            bool isPending = string.Equals(status, AISIWebhookRetry.StatusPending, StringComparison.Ordinal);
+            bool isProcessing = string.Equals(status, AISIWebhookRetry.StatusProcessing, StringComparison.Ordinal);
+
             AuthenticatedWebhookHandlerBase handler = CreateHandler(current.HandlerType);
+
+            bool hasDedupClaim = false;
+            Guid dedupClaimToken = Guid.Empty;
+            TimeSpan dedupWindow = TimeSpan.Zero;
+
+            // Only original deliveries own an AISIWebhookDedup row; rows born as duplicates never alter the original's entry.
+            bool ownsDedupEntry =
+                current.OriginalRetryID is null &&
+                current.WebHookID.HasValue &&
+                !string.IsNullOrEmpty(current.KeyHash);
+
+            if ((isPending || isProcessing) && ownsDedupEntry)
+            {
+                DeduplicationOptions policy = ErpDeduplicationPolicyProvider.GetPolicy(current.WebHookID!.Value);
+                AISIWebhookDeliveryStore.ManualReplayClaim claim = AISIWebhookDeliveryStore.TryClaimDedupForManualReplay(
+                    current.WebHookID.Value,
+                    current.KeyHash!,
+                    current.KeySource,
+                    current.DeduplicationKey,
+                    retryId,
+                    policy);
+
+                if (claim.IsInProgress)
+                {
+                    throw new PXException(Messages.RetryInProgress, retryId);
+                }
+
+                if (!claim.IsAcquired)
+                {
+                    throw new PXException(Messages.RetryNotPending, retryId);
+                }
+
+                hasDedupClaim = true;
+                dedupClaimToken = claim.ClaimToken;
+                dedupWindow = claim.Window;
+            }
+
+            if (isProcessing)
+            {
+                if (!hasDedupClaim)
+                {
+                    TimeSpan lease = TimeSpan.FromMinutes(DeduplicationOptions.DefaultProcessingLeaseMinutes);
+                    if (!AISIWebhookRetryStore.TryClaimStaleProcessingWithoutDedup(retryId, lease))
+                    {
+                        throw new PXException(Messages.RetryInProgress, retryId);
+                    }
+                }
+            }
+            else if (!AISIWebhookRetryStore.TryTransitionStatus(retryId, status, AISIWebhookRetry.StatusProcessing))
+            {
+                if (hasDedupClaim)
+                {
+                    AISIWebhookDeliveryStore.RevertManualReplayToPending(current.WebHookID!.Value, current.KeyHash!, dedupClaimToken);
+                }
+
+                AISIWebhookRetry? raced = PXGraph.CreateInstance<AISIWebhookRetryStore>().FindCurrent(retryId);
+                if (string.Equals(raced?.Status, AISIWebhookRetry.StatusProcessing, StringComparison.Ordinal))
+                {
+                    throw new PXException(Messages.RetryInProgress, retryId);
+                }
+
+                throw new PXException(Messages.RetryNotPending, retryId);
+            }
+
+            // A reclaimed Processing row becomes Needs Processing if cancelled, so it moves into the standard failure queue cleanly.
+            string cancelRevertStatus = isProcessing ? AISIWebhookRetry.StatusPending : status;
+
             byte[] body = current.Body ?? Array.Empty<byte>();
-            ReplayWebhookContext replay = new ReplayWebhookContext(current.WebHookID!.Value, body, current.Method, current.ContentType, current.TraceIdentifier);
+            ReplayWebhookContext replay = new ReplayWebhookContext(
+                current.WebHookID!.Value,
+                body,
+                current.Method,
+                current.ContentType,
+                current.TraceIdentifier);
 
             try
             {
                 await handler.ReplayAsync(replay, body, cancellation);
+
+                if (replay.Response.StatusCode >= 400)
+                {
+                    throw new PXException(Messages.RetryReturnedErrorStatus, replay.Response.StatusCode);
+                }
             }
-            catch (Exception failure) when (!(failure is OperationCanceledException && cancellation.IsCancellationRequested))
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
             {
-                RecordFailure(retryId, failure);
+                AISIWebhookRetryStore.RevertStatus(retryId, cancelRevertStatus);
+                if (hasDedupClaim)
+                {
+                    AISIWebhookDeliveryStore.RevertManualReplayToPending(current.WebHookID!.Value, current.KeyHash!, dedupClaimToken);
+                }
+
+                throw;
+            }
+            catch (Exception failure)
+            {
+                RecordFailure(retryId, current, hasDedupClaim, dedupClaimToken, failure);
                 throw;
             }
 
-            PXGraph.CreateInstance<AISIWebhookRetryStore>().MarkSucceeded(retryId);
+            DateTime completedUtc = DateTime.UtcNow;
+            if (hasDedupClaim)
+            {
+                AISIWebhookDeliveryStore.CompleteManualReplaySucceeded(
+                    current.WebHookID!.Value,
+                    current.KeyHash!,
+                    dedupClaimToken,
+                    retryId,
+                    completedUtc,
+                    dedupWindow);
+            }
+            else
+            {
+                AISIWebhookRetryStore.MarkSucceeded(retryId, completedUtc);
+            }
         }
+        #endregion
 
-        /// <summary>Stores a failed replay on its row, tracing rather than throwing so the original failure is the one reported.</summary>
-        private static void RecordFailure(int retryId, Exception failure)
+        #region Internals
+        private static bool IsActionableStatus(string? status) =>
+            string.Equals(status, AISIWebhookRetry.StatusPending, StringComparison.Ordinal) ||
+            string.Equals(status, AISIWebhookRetry.StatusSuspectedDuplicate, StringComparison.Ordinal) ||
+            string.Equals(status, AISIWebhookRetry.StatusDuplicate, StringComparison.Ordinal) ||
+            string.Equals(status, AISIWebhookRetry.StatusProcessing, StringComparison.Ordinal);
+
+        private static void RecordFailure(
+            int retryId,
+            AISIWebhookRetry current,
+            bool hasDedupClaim,
+            Guid dedupClaimToken,
+            Exception failure)
         {
             try
             {
-                PXGraph.CreateInstance<AISIWebhookRetryStore>().MarkFailedAgain(retryId, failure.Message);
+                DateTime failedUtc = DateTime.UtcNow;
+                if (hasDedupClaim)
+                {
+                    AISIWebhookDeliveryStore.CompleteManualReplayFailed(
+                        current.WebHookID!.Value,
+                        current.KeyHash!,
+                        dedupClaimToken,
+                        retryId,
+                        failedUtc,
+                        failure.Message);
+                }
+                else
+                {
+                    AISIWebhookRetryStore.MarkFailed(retryId, failedUtc, failure.Message);
+                }
             }
             catch (Exception persistFailure)
             {
@@ -143,7 +304,6 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
             }
         }
 
-        /// <summary>Instantiates the stored handler type, resolving it only from assemblies already loaded so a row can never load new code.</summary>
         private static AuthenticatedWebhookHandlerBase CreateHandler(string? handlerTypeName)
         {
             Type? type = string.IsNullOrEmpty(handlerTypeName) ? null : ResolveLoadedType(handlerTypeName!);
@@ -167,7 +327,6 @@ namespace AISI.AcumaticaWebhookAuthenticator.Acumatica
             }
         }
 
-        /// <summary>Finds a type by full name across the assemblies loaded in this AppDomain.</summary>
         private static Type? ResolveLoadedType(string fullName)
         {
             foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
